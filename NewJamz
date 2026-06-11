@@ -1,0 +1,1742 @@
+import * as React from 'react';
+import {
+  useState,
+  useEffect,
+  useRef,
+  useContext,
+  createContext,
+} from 'react';
+import {
+  ScrollView,
+  Text,
+  StyleSheet,
+  View,
+  TouchableOpacity,
+  Switch,
+  Alert,
+  Share,
+  TextInput,
+  ActivityIndicator,
+} from 'react-native';
+import { createDrawerNavigator } from '@react-navigation/drawer';
+import { NavigationContainer } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import Slider from '@react-native-community/slider';
+import { Audio } from 'expo-av';
+import * as DocumentPicker from 'expo-document-picker';
+
+// ─────────────────────────────────────────────
+// DEMO AUDIO (replace with your own track URLs
+// or Apple Music / streaming integration later)
+// ─────────────────────────────────────────────
+const DEMO_TRACK_A = 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
+const DEMO_TRACK_B = 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-2.mp3';
+const BASE_BPM = 120;
+
+// ─────────────────────────────────────────────
+// GLOBAL APP STATE — history log + saved presets
+// ─────────────────────────────────────────────
+const AppContext = createContext(null);
+
+function AppProvider({ children }) {
+  const [history, setHistory] = useState([
+    {
+      id: 'h1',
+      title: 'Temptation — Lo-Fi Chill',
+      detail: 'BPM 96 · Key -2 · Vocals off',
+      date: 'Yesterday, 9:14 PM',
+    },
+  ]);
+  const [presets, setPresets] = useState([
+    {
+      id: 'p1',
+      name: 'Late Night Chill',
+      detail: 'BPM 90 · Key -1 · Drums low · Lo-Fi',
+    },
+  ]);
+
+  const addHistory = (title, detail) =>
+    setHistory((h) => [
+      {
+        id: Date.now().toString(),
+        title,
+        detail,
+        date: new Date().toLocaleString(),
+      },
+      ...h,
+    ]);
+
+  const addPreset = (name, detail) =>
+    setPresets((p) => [{ id: Date.now().toString(), name, detail }, ...p]);
+
+  const deletePreset = (id) =>
+    setPresets((p) => p.filter((x) => x.id !== id));
+
+  return (
+    <AppContext.Provider
+      value={{ history, addHistory, presets, addPreset, deletePreset }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+}
+
+// ─────────────────────────────────────────────
+// MIC RECORDER HOOK — real recording via expo-av
+// ─────────────────────────────────────────────
+function useRecorder(onSaved) {
+  const [isRecording, setIsRecording] = useState(false);
+  const recordingRef = useRef(null);
+
+  const toggleRecording = async () => {
+    try {
+      if (isRecording) {
+        await recordingRef.current.stopAndUnloadAsync();
+        const uri = recordingRef.current.getURI();
+        recordingRef.current = null;
+        setIsRecording(false);
+        await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
+        onSaved && onSaved(uri);
+        Alert.alert('Mix Saved! 🎉', `Your session was recorded to:\n${uri}`);
+      } else {
+        const perm = await Audio.requestPermissionsAsync();
+        if (!perm.granted) {
+          Alert.alert('Permission needed', 'Microphone access is required to record your mix.');
+          return;
+        }
+        await Audio.setAudioModeAsync({
+          allowsRecordingIOS: true,
+          playsInSilentModeIOS: true,
+        });
+        const { recording } = await Audio.Recording.createAsync(
+          Audio.RecordingOptionsPresets.HIGH_QUALITY
+        );
+        recordingRef.current = recording;
+        setIsRecording(true);
+      }
+    } catch (e) {
+      Alert.alert('Recording error', e.message);
+      setIsRecording(false);
+    }
+  };
+
+  return { isRecording, toggleRecording };
+}
+
+// ─────────────────────────────────────────────
+// MOCK SYNCED LYRICS (timestamps in seconds)
+// ─────────────────────────────────────────────
+const LYRICS = [
+  { t: 0, line: 'Oh, you’ve got green eyes' },
+  { t: 8, line: 'Oh, you’ve got blue eyes' },
+  { t: 16, line: 'Oh, you’ve got grey eyes' },
+  { t: 24, line: 'And I’ve never seen anyone quite like you before' },
+  { t: 34, line: 'No, I’ve never met anyone quite like you before' },
+  { t: 44, line: 'Bolts from above hurt the people down below' },
+  { t: 54, line: 'People in this world, we have no place to go' },
+];
+
+// ─────────────────────────────────────────────
+// HOME SCREEN — remix controls for current song
+// ─────────────────────────────────────────────
+function HomeScreen({ navigation }) {
+  const { addHistory, addPreset } = useContext(AppContext);
+
+  const [tracks, setTracks] = useState({
+    vocals: true,
+    drums: true,
+    synths: true,
+    guitar: true,
+  });
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+
+  // BPM Matcher — real tempo change, pitch-corrected
+  const [bpmRate, setBpmRate] = useState(1.0);
+  // Key Changer — semitone shift (vinyl-style via playback rate)
+  const [semitones, setSemitones] = useState(0);
+  // Loop section
+  const [loopA, setLoopA] = useState(null);
+  const [loopB, setLoopB] = useState(null);
+  // Playback position
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(1);
+  // Lyrics
+  const [showLyrics, setShowLyrics] = useState(false);
+  // Preset name input
+  const [presetName, setPresetName] = useState('');
+
+  const soundRef = useRef(null);
+  const loopRef = useRef({ a: null, b: null });
+  loopRef.current = { a: loopA, b: loopB };
+
+  const { isRecording, toggleRecording } = useRecorder((uri) =>
+    addHistory('Recorded Mix — Temptation', `Saved session · ${new Date().toLocaleTimeString()}`)
+  );
+
+  // Compose final playback rate: tempo × key shift.
+  // When key shift = 0, pitch correction keeps the key while tempo changes.
+  // When key shift ≠ 0, we disable pitch correction so rate bends the pitch
+  // (vinyl-style). True independent transposition needs a DSP backend.
+  const applyRate = async (tempo, semis) => {
+    if (!soundRef.current) return;
+    const rate = tempo * Math.pow(2, semis / 12);
+    try {
+      await soundRef.current.setRateAsync(
+        Math.min(Math.max(rate, 0.5), 2.0),
+        semis === 0 // shouldCorrectPitch
+      );
+    } catch (e) {}
+  };
+
+  const onStatus = (status) => {
+    if (!status.isLoaded) return;
+    setPosition(status.positionMillis / 1000);
+    if (status.durationMillis) setDuration(status.durationMillis / 1000);
+    setIsPlaying(status.isPlaying);
+    // Loop section: jump back to A when we pass B
+    const { a, b } = loopRef.current;
+    if (a != null && b != null && status.positionMillis / 1000 >= b) {
+      soundRef.current && soundRef.current.setPositionAsync(a * 1000);
+    }
+  };
+
+  const togglePlay = async () => {
+    try {
+      if (!soundRef.current) {
+        setIsLoading(true);
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+        const { sound } = await Audio.Sound.createAsync(
+          { uri: DEMO_TRACK_A },
+          { shouldPlay: true, progressUpdateIntervalMillis: 250 },
+          onStatus
+        );
+        soundRef.current = sound;
+        setIsLoading(false);
+        await applyRate(bpmRate, semitones);
+        return;
+      }
+      const status = await soundRef.current.getStatusAsync();
+      if (status.isPlaying) await soundRef.current.pauseAsync();
+      else await soundRef.current.playAsync();
+    } catch (e) {
+      setIsLoading(false);
+      Alert.alert('Playback error', e.message);
+    }
+  };
+
+  const seekBy = async (secs) => {
+    if (!soundRef.current) return;
+    await soundRef.current.setPositionAsync(
+      Math.max(0, (position + secs) * 1000)
+    );
+  };
+
+  // Unload audio when leaving the screen
+  useEffect(() => {
+    return () => {
+      if (soundRef.current) soundRef.current.unloadAsync();
+    };
+  }, []);
+
+  const changeBpm = (v) => {
+    setBpmRate(v);
+    applyRate(v, semitones);
+  };
+
+  const changeKey = (delta) => {
+    const next = Math.min(6, Math.max(-6, semitones + delta));
+    setSemitones(next);
+    applyRate(bpmRate, next);
+  };
+
+  const setLoopPoint = () => {
+    if (loopA == null) {
+      setLoopA(position);
+    } else if (loopB == null) {
+      if (position > loopA) setLoopB(position);
+      else Alert.alert('Loop', 'Point B must come after point A.');
+    } else {
+      setLoopA(null);
+      setLoopB(null);
+    }
+  };
+
+  const fmt = (s) => {
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+  };
+
+  const currentSettingsDetail = () =>
+    `BPM ${Math.round(BASE_BPM * bpmRate)} · Key ${semitones >= 0 ? '+' : ''}${semitones} · ` +
+    Object.entries(tracks)
+      .filter(([, v]) => !v)
+      .map(([k]) => `${k} off`)
+      .join(' · ');
+
+  const savePreset = () => {
+    const name = presetName.trim() || `Preset ${new Date().toLocaleTimeString()}`;
+    addPreset(name, currentSettingsDetail());
+    setPresetName('');
+    Alert.alert('Preset Saved ⭐', `"${name}" added to your presets.`);
+  };
+
+  const shareRemix = async () => {
+    try {
+      await Share.share({
+        message: `🎧 Check out my NewJamz remix of "Temptation" by New Order! ${currentSettingsDetail()}`,
+      });
+      addHistory('Shared remix — Temptation', currentSettingsDetail());
+    } catch (e) {}
+  };
+
+  const toggleTrack = (key) => {
+    setTracks((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const trackList = [
+    { key: 'vocals', label: 'Vocals', emoji: '🎤' },
+    { key: 'drums', label: 'Drums', emoji: '🥁' },
+    { key: 'synths', label: 'Synths', emoji: '🎹' },
+    { key: 'guitar', label: 'Guitar / Bass', emoji: '🎸' },
+  ];
+
+  const currentLyricIndex = LYRICS.reduce(
+    (acc, l, i) => (position >= l.t ? i : acc),
+    0
+  );
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      {/* Header */}
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.openDrawer()}>
+          <Ionicons name="menu-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>NewJamz</Text>
+        <TouchableOpacity onPress={() => navigation.navigate('Profile')}>
+          <Ionicons name="person-circle-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+      </View>
+
+      {/* Now Playing Card */}
+      <View style={styles.nowPlayingCard}>
+        <View style={styles.albumArtPlaceholder}>
+          <Ionicons name="musical-notes-outline" size={64} color="#FF5656" />
+        </View>
+        <Text style={styles.songTitle}>Temptation</Text>
+        <Text style={styles.songArtist}>New Order</Text>
+
+        {/* Progress */}
+        <View style={styles.progressRow}>
+          <Text style={styles.timeText}>{fmt(position)}</Text>
+          <Slider
+            style={{ flex: 1, marginHorizontal: 8 }}
+            minimumValue={0}
+            maximumValue={duration}
+            value={position}
+            minimumTrackTintColor="#FF5656"
+            maximumTrackTintColor="#444"
+            thumbTintColor="#FF5656"
+            onSlidingComplete={(v) =>
+              soundRef.current && soundRef.current.setPositionAsync(v * 1000)
+            }
+          />
+          <Text style={styles.timeText}>{fmt(duration)}</Text>
+        </View>
+      </View>
+
+      {/* Playback Controls */}
+      <View style={styles.playbackRow}>
+        <TouchableOpacity onPress={() => seekBy(-10)}>
+          <Ionicons name="play-back-outline" size={32} color="#fff" />
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.playButton} onPress={togglePlay}>
+          {isLoading ? (
+            <ActivityIndicator color="#FF5656" />
+          ) : (
+            <Ionicons name={isPlaying ? 'pause' : 'play'} size={32} color="#FF5656" />
+          )}
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => seekBy(10)}>
+          <Ionicons name="play-forward-outline" size={32} color="#fff" />
+        </TouchableOpacity>
+        <TouchableOpacity onPress={shareRemix}>
+          <Ionicons name="share-social-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+        <TouchableOpacity onPress={toggleRecording}>
+          <Ionicons
+            name={isRecording ? 'stop-circle' : 'radio-button-on'}
+            size={30}
+            color={isRecording ? '#FF5656' : '#fff'}
+          />
+        </TouchableOpacity>
+      </View>
+      {isRecording && (
+        <Text style={styles.recordingBanner}>● REC — recording your mix session…</Text>
+      )}
+
+      {/* BPM Matcher */}
+      <Text style={styles.sectionLabel}>BPM Matcher</Text>
+      <View style={styles.controlCard}>
+        <View style={styles.controlHeaderRow}>
+          <Ionicons name="speedometer-outline" size={20} color="#FF5656" />
+          <Text style={styles.controlValue}>{Math.round(BASE_BPM * bpmRate)} BPM</Text>
+          <TouchableOpacity onPress={() => changeBpm(1.0)}>
+            <Text style={styles.resetText}>Reset</Text>
+          </TouchableOpacity>
+        </View>
+        <Slider
+          minimumValue={0.5}
+          maximumValue={2.0}
+          step={0.05}
+          value={bpmRate}
+          minimumTrackTintColor="#FF5656"
+          maximumTrackTintColor="#444"
+          thumbTintColor="#FF5656"
+          onValueChange={changeBpm}
+        />
+        <Text style={styles.helperText}>
+          Tempo changes in real time — pitch stays locked while Key is at 0.
+        </Text>
+      </View>
+
+      {/* Key Changer */}
+      <Text style={styles.sectionLabel}>Key Changer</Text>
+      <View style={styles.controlCard}>
+        <View style={styles.keyRow}>
+          <TouchableOpacity style={styles.keyButton} onPress={() => changeKey(-1)}>
+            <Ionicons name="remove" size={24} color="#fff" />
+          </TouchableOpacity>
+          <Text style={styles.controlValue}>
+            {semitones >= 0 ? '+' : ''}{semitones} st
+          </Text>
+          <TouchableOpacity style={styles.keyButton} onPress={() => changeKey(1)}>
+            <Ionicons name="add" size={24} color="#fff" />
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.helperText}>
+          Transpose to fit a vocal range. (Vinyl-style shift — tempo bends with pitch.)
+        </Text>
+      </View>
+
+      {/* Loop Section */}
+      <Text style={styles.sectionLabel}>Loop Section</Text>
+      <View style={styles.controlCard}>
+        <View style={styles.loopRow}>
+          <View style={styles.loopBadge}>
+            <Text style={styles.loopBadgeText}>A: {loopA != null ? fmt(loopA) : '--'}</Text>
+          </View>
+          <View style={styles.loopBadge}>
+            <Text style={styles.loopBadgeText}>B: {loopB != null ? fmt(loopB) : '--'}</Text>
+          </View>
+          <TouchableOpacity style={styles.loopButton} onPress={setLoopPoint}>
+            <Ionicons name="repeat-outline" size={18} color="#fff" />
+            <Text style={styles.loopButtonText}>
+              {loopA == null ? 'Set A' : loopB == null ? 'Set B' : 'Clear'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+        {loopA != null && loopB != null && (
+          <Text style={styles.helperText}>🔁 Looping {fmt(loopA)} → {fmt(loopB)} like a DJ</Text>
+        )}
+      </View>
+
+      {/* Lyrics Display */}
+      <View style={styles.lyricsHeaderRow}>
+        <Text style={styles.sectionLabel}>Lyrics</Text>
+        <Switch
+          value={showLyrics}
+          onValueChange={setShowLyrics}
+          trackColor={{ false: '#555', true: '#FF5656' }}
+          thumbColor={showLyrics ? '#fff' : '#aaa'}
+        />
+      </View>
+      {showLyrics && (
+        <View style={styles.lyricsCard}>
+          {LYRICS.map((l, i) => (
+            <Text
+              key={l.t}
+              style={[styles.lyricLine, i === currentLyricIndex && styles.lyricLineActive]}
+            >
+              {l.line}
+            </Text>
+          ))}
+        </View>
+      )}
+
+      {/* AI Remix Controls */}
+      <Text style={styles.sectionLabel}>AI Remix Controls</Text>
+      <View style={styles.remixCard}>
+        {trackList.map(({ key, label, emoji }) => (
+          <View key={key} style={styles.trackRow}>
+            <Text style={styles.trackEmoji}>{emoji}</Text>
+            <Text style={styles.trackLabel}>{label}</Text>
+            <Switch
+              value={tracks[key]}
+              onValueChange={() => toggleTrack(key)}
+              trackColor={{ false: '#555', true: '#FF5656' }}
+              thumbColor={tracks[key] ? '#fff' : '#aaa'}
+            />
+          </View>
+        ))}
+      </View>
+
+      {/* Save Preset */}
+      <Text style={styles.sectionLabel}>Save Preset</Text>
+      <View style={styles.presetRow}>
+        <TextInput
+          style={styles.presetInput}
+          placeholder="Name this remix…"
+          placeholderTextColor="#777"
+          value={presetName}
+          onChangeText={setPresetName}
+        />
+        <TouchableOpacity style={styles.presetSaveButton} onPress={savePreset}>
+          <Ionicons name="star-outline" size={18} color="#fff" />
+        </TouchableOpacity>
+      </View>
+
+      {/* AI Tools Button */}
+      <TouchableOpacity
+        style={styles.primaryButton}
+        onPress={() => navigation.navigate('AI Tools')}
+      >
+        <Ionicons name="sparkles-outline" size={18} color="#fff" />
+        <Text style={styles.primaryButtonText}>Open AI Tools</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={styles.secondaryButton}
+        onPress={() => navigation.navigate('DJ Mode')}
+      >
+        <Text style={styles.secondaryButtonText}>🎛️ Enter DJ Mode</Text>
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// AI TOOLS SCREEN — style transfer, mood, stems
+// ─────────────────────────────────────────────
+function AIToolsScreen({ navigation }) {
+  const { addHistory } = useContext(AppContext);
+
+  const styles_list = [
+    { label: 'Lo-Fi Chill', emoji: '☁️' },
+    { label: 'Hard Techno', emoji: '⚡' },
+    { label: 'Jazz Reharmonize', emoji: '🎷' },
+    { label: 'Orchestral Swell', emoji: '🎻' },
+    { label: '80s Synthwave', emoji: '🌆' },
+    { label: 'Acoustic Strip', emoji: '🎸' },
+  ];
+
+  const [selected, setSelected] = useState(null);
+
+  // Mood Detection
+  const [analyzing, setAnalyzing] = useState(false);
+  const [mood, setMood] = useState(null);
+
+  // Auto-Mix
+  const [autoMixing, setAutoMixing] = useState(false);
+
+  // Stem Separator
+  const [stemFile, setStemFile] = useState(null);
+  const [stemProgress, setStemProgress] = useState(0);
+  const [stemsReady, setStemsReady] = useState(false);
+  const stemTimer = useRef(null);
+
+  useEffect(() => () => clearInterval(stemTimer.current), []);
+
+  const detectMood = () => {
+    setAnalyzing(true);
+    setMood(null);
+    setTimeout(() => {
+      const moods = [
+        { mood: 'Melancholy & Dreamy 🌙', style: 'Lo-Fi Chill' },
+        { mood: 'High Energy 🔥', style: 'Hard Techno' },
+        { mood: 'Smooth & Sophisticated 🥂', style: 'Jazz Reharmonize' },
+        { mood: 'Nostalgic & Neon 🌆', style: '80s Synthwave' },
+      ];
+      const pick = moods[Math.floor(Math.random() * moods.length)];
+      setMood(pick);
+      setSelected(pick.style);
+      setAnalyzing(false);
+    }, 2200);
+  };
+
+  const autoMix = () => {
+    setAutoMixing(true);
+    setTimeout(() => {
+      setAutoMixing(false);
+      const detail = 'BPM 102 · Key +1 · Vocals up · Drums punchy · Lo-Fi texture';
+      addHistory('Auto-Mix — Temptation', detail);
+      Alert.alert('Auto-Mix Complete ✨', `AI chose the best settings:\n\n${detail}`);
+    }, 2500);
+  };
+
+  const pickStemFile = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ type: 'audio/*' });
+      if (result.canceled) return;
+      const file = result.assets[0];
+      setStemFile(file.name);
+      setStemsReady(false);
+      setStemProgress(0);
+      stemTimer.current = setInterval(() => {
+        setStemProgress((p) => {
+          if (p >= 100) {
+            clearInterval(stemTimer.current);
+            setStemsReady(true);
+            addHistory(`Stems separated — ${file.name}`, 'Vocals · Drums · Bass · Melody');
+            return 100;
+          }
+          return p + 4;
+        });
+      }, 120);
+    } catch (e) {
+      Alert.alert('Error', e.message);
+    }
+  };
+
+  const stems = [
+    { label: 'Vocals', emoji: '🎤' },
+    { label: 'Drums', emoji: '🥁' },
+    { label: 'Bass', emoji: '🎸' },
+    { label: 'Melody', emoji: '🎹' },
+  ];
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back-outline" size={26} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>AI Tools</Text>
+        <View style={{ width: 26 }} />
+      </View>
+
+      {/* Mood Detection */}
+      <Text style={styles.sectionLabel}>Mood Detection</Text>
+      <View style={styles.controlCard}>
+        {analyzing ? (
+          <View style={styles.analyzingRow}>
+            <ActivityIndicator color="#FF5656" />
+            <Text style={styles.helperText}>  Listening to the track…</Text>
+          </View>
+        ) : mood ? (
+          <Text style={styles.moodResult}>
+            This track feels {mood.mood}{'\n'}
+            <Text style={styles.helperText}>Suggested remix: {mood.style} (auto-selected below)</Text>
+          </Text>
+        ) : (
+          <Text style={styles.helperText}>Let AI analyze the vibe and suggest a remix style.</Text>
+        )}
+        <TouchableOpacity style={styles.smallButton} onPress={detectMood} disabled={analyzing}>
+          <Ionicons name="pulse-outline" size={16} color="#fff" />
+          <Text style={styles.smallButtonText}>Detect Mood</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Auto-Mix */}
+      <Text style={styles.sectionLabel}>Auto-Mix</Text>
+      <View style={styles.controlCard}>
+        <Text style={styles.helperText}>One tap — AI picks the best remix settings for this song.</Text>
+        <TouchableOpacity style={styles.smallButton} onPress={autoMix} disabled={autoMixing}>
+          {autoMixing ? (
+            <ActivityIndicator color="#fff" size="small" />
+          ) : (
+            <Ionicons name="flash-outline" size={16} color="#fff" />
+          )}
+          <Text style={styles.smallButtonText}>{autoMixing ? 'Mixing…' : 'Auto-Mix This Track'}</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Stem Separator */}
+      <Text style={styles.sectionLabel}>Stem Separator</Text>
+      <View style={styles.controlCard}>
+        <Text style={styles.helperText}>
+          Upload any song and AI splits it into vocals, drums, bass, and melody.
+        </Text>
+        <TouchableOpacity style={styles.smallButton} onPress={pickStemFile}>
+          <Ionicons name="cloud-upload-outline" size={16} color="#fff" />
+          <Text style={styles.smallButtonText}>{stemFile ? 'Pick Another Song' : 'Upload a Song'}</Text>
+        </TouchableOpacity>
+        {stemFile && !stemsReady && (
+          <View style={{ marginTop: 12 }}>
+            <Text style={styles.helperText}>Separating "{stemFile}" — {stemProgress}%</Text>
+            <View style={styles.progressBarOuter}>
+              <View style={[styles.progressBarInner, { width: `${stemProgress}%` }]} />
+            </View>
+          </View>
+        )}
+        {stemsReady && (
+          <View style={{ marginTop: 8 }}>
+            {stems.map((s) => (
+              <View key={s.label} style={styles.trackRow}>
+                <Text style={styles.trackEmoji}>{s.emoji}</Text>
+                <Text style={styles.trackLabel}>{s.label}</Text>
+                <Ionicons name="download-outline" size={20} color="#FF5656" />
+              </View>
+            ))}
+          </View>
+        )}
+      </View>
+
+      <Text style={styles.sectionLabel}>Pick a Style Remix</Text>
+      <View style={styles.styleGrid}>
+        {styles_list.map((s) => (
+          <TouchableOpacity
+            key={s.label}
+            style={[
+              styles.styleChip,
+              selected === s.label && styles.styleChipSelected,
+            ]}
+            onPress={() => setSelected(s.label)}
+          >
+            <Text style={styles.styleEmoji}>{s.emoji}</Text>
+            <Text
+              style={[
+                styles.styleChipText,
+                selected === s.label && styles.styleChipTextSelected,
+              ]}
+            >
+              {s.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      {selected && (
+        <TouchableOpacity
+          style={styles.primaryButton}
+          onPress={() => {
+            addHistory(`Style remix — ${selected}`, 'Applied to Temptation');
+            Alert.alert('Remixing!', `Applying "${selected}" style to your track...`);
+          }}
+        >
+          <Ionicons name="color-wand-outline" size={18} color="#fff" />
+          <Text style={styles.primaryButtonText}>Apply "{selected}"</Text>
+        </TouchableOpacity>
+      )}
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// DJ MODE — crossfader, effects board, record
+// ─────────────────────────────────────────────
+function DJModeScreen({ navigation }) {
+  const { addHistory } = useContext(AppContext);
+  const [crossfade, setCrossfade] = useState(0.5);
+  const [deckA, setDeckA] = useState({ loaded: false, playing: false });
+  const [deckB, setDeckB] = useState({ loaded: false, playing: false });
+  const soundA = useRef(null);
+  const soundB = useRef(null);
+
+  const [effects, setEffects] = useState({
+    reverb: false,
+    echo: false,
+    distortion: false,
+    filter: false,
+  });
+
+  const { isRecording, toggleRecording } = useRecorder(() =>
+    addHistory('DJ session recorded', 'Crossfader mix session')
+  );
+
+  const loadDeck = async (deck) => {
+    const isA = deck === 'A';
+    const ref = isA ? soundA : soundB;
+    const setDeck = isA ? setDeckA : setDeckB;
+    const uri = isA ? DEMO_TRACK_A : DEMO_TRACK_B;
+    try {
+      if (!ref.current) {
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+        const { sound } = await Audio.Sound.createAsync(
+          { uri },
+          { shouldPlay: true, volume: isA ? 1 - crossfade : crossfade }
+        );
+        ref.current = sound;
+        setDeck({ loaded: true, playing: true });
+        return;
+      }
+      const status = await ref.current.getStatusAsync();
+      if (status.isPlaying) {
+        await ref.current.pauseAsync();
+        setDeck((d) => ({ ...d, playing: false }));
+      } else {
+        await ref.current.playAsync();
+        setDeck((d) => ({ ...d, playing: true }));
+      }
+    } catch (e) {
+      Alert.alert('Deck error', e.message);
+    }
+  };
+
+  const onCrossfade = (v) => {
+    setCrossfade(v);
+    if (soundA.current) soundA.current.setVolumeAsync(1 - v);
+    if (soundB.current) soundB.current.setVolumeAsync(v);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (soundA.current) soundA.current.unloadAsync();
+      if (soundB.current) soundB.current.unloadAsync();
+    };
+  }, []);
+
+  const fxList = [
+    { key: 'reverb', label: 'Reverb', emoji: '🌊' },
+    { key: 'echo', label: 'Echo', emoji: '📢' },
+    { key: 'distortion', label: 'Distortion', emoji: '🔥' },
+    { key: 'filter', label: 'Filter', emoji: '🎚️' },
+  ];
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back-outline" size={26} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>DJ Mode</Text>
+        <TouchableOpacity onPress={toggleRecording}>
+          <Ionicons
+            name={isRecording ? 'stop-circle' : 'radio-button-on'}
+            size={26}
+            color={isRecording ? '#FF5656' : '#fff'}
+          />
+        </TouchableOpacity>
+      </View>
+      {isRecording && (
+        <Text style={styles.recordingBanner}>● REC — recording your DJ session…</Text>
+      )}
+
+      {/* Decks */}
+      <View style={styles.deckRow}>
+        {[
+          { id: 'A', title: 'Deck A', song: 'Temptation', deck: deckA },
+          { id: 'B', title: 'Deck B', song: 'Blue Monday', deck: deckB },
+        ].map(({ id, title, song, deck }) => (
+          <View key={id} style={styles.deckCard}>
+            <Text style={styles.deckTitle}>{title}</Text>
+            <Text style={styles.deckSong}>{song}</Text>
+            <TouchableOpacity style={styles.deckPlayButton} onPress={() => loadDeck(id)}>
+              <Ionicons
+                name={deck.playing ? 'pause' : 'play'}
+                size={24}
+                color="#FF5656"
+              />
+            </TouchableOpacity>
+          </View>
+        ))}
+      </View>
+
+      {/* Crossfader */}
+      <Text style={styles.sectionLabel}>Crossfader</Text>
+      <View style={styles.controlCard}>
+        <Slider
+          minimumValue={0}
+          maximumValue={1}
+          value={crossfade}
+          minimumTrackTintColor="#FF5656"
+          maximumTrackTintColor="#FF5656"
+          thumbTintColor="#fff"
+          onValueChange={onCrossfade}
+        />
+        <View style={styles.crossfadeLabels}>
+          <Text style={[styles.helperText, crossfade < 0.4 && styles.fxActiveText]}>◀ Deck A</Text>
+          <Text style={[styles.helperText, crossfade > 0.6 && styles.fxActiveText]}>Deck B ▶</Text>
+        </View>
+        <Text style={styles.helperText}>Real-time volume blend between both decks.</Text>
+      </View>
+
+      {/* Effects Board */}
+      <Text style={styles.sectionLabel}>Effects Board</Text>
+      <View style={styles.styleGrid}>
+        {fxList.map((fx) => (
+          <TouchableOpacity
+            key={fx.key}
+            style={[styles.styleChip, effects[fx.key] && styles.styleChipSelected]}
+            onPress={() =>
+              setEffects((e) => ({ ...e, [fx.key]: !e[fx.key] }))
+            }
+          >
+            <Text style={styles.styleEmoji}>{fx.emoji}</Text>
+            <Text
+              style={[styles.styleChipText, effects[fx.key] && styles.styleChipTextSelected]}
+            >
+              {fx.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <Text style={styles.helperText}>
+        Effect DSP requires an audio engine backend (e.g. react-native-audio-api) — toggles are wired and ready.
+      </Text>
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// SOCIAL — remix feed + battles + sharing
+// ─────────────────────────────────────────────
+function SocialScreen({ navigation }) {
+  const [tab, setTab] = useState('feed');
+
+  const [feed, setFeed] = useState([
+    { id: 'f1', user: 'DJ_Nova', song: 'Temptation', style: 'Hard Techno ⚡', likes: 128, liked: false },
+    { id: 'f2', user: 'lofi_lena', song: 'Blue Monday', style: 'Lo-Fi Chill ☁️', likes: 96, liked: false },
+    { id: 'f3', user: 'synth_sam', song: 'Bizarre Love Triangle', style: '80s Synthwave 🌆', likes: 74, liked: false },
+    { id: 'f4', user: 'jazzcat', song: 'True Faith', style: 'Jazz Reharmonize 🎷', likes: 51, liked: false },
+  ]);
+
+  const [battles, setBattles] = useState([
+    {
+      id: 'b1',
+      song: 'Temptation',
+      a: { user: 'DJ_Nova', votes: 42 },
+      b: { user: 'lofi_lena', votes: 38 },
+      voted: null,
+    },
+    {
+      id: 'b2',
+      song: 'Age of Consent',
+      a: { user: 'synth_sam', votes: 19 },
+      b: { user: 'jazzcat', votes: 27 },
+      voted: null,
+    },
+  ]);
+
+  const toggleLike = (id) =>
+    setFeed((f) =>
+      f.map((p) =>
+        p.id === id
+          ? { ...p, liked: !p.liked, likes: p.likes + (p.liked ? -1 : 1) }
+          : p
+      )
+    );
+
+  const vote = (battleId, side) =>
+    setBattles((bs) =>
+      bs.map((b) => {
+        if (b.id !== battleId || b.voted) return b;
+        return {
+          ...b,
+          voted: side,
+          [side]: { ...b[side], votes: b[side].votes + 1 },
+        };
+      })
+    );
+
+  const challengeFriend = async () => {
+    try {
+      await Share.share({
+        message:
+          '⚔️ I challenge you to a NewJamz Remix Battle! Song: "Temptation" by New Order. Best remix wins. Download NewJamz and bring it. 🎧',
+      });
+    } catch (e) {}
+  };
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.openDrawer()}>
+          <Ionicons name="menu-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>Social</Text>
+        <View style={{ width: 28 }} />
+      </View>
+
+      {/* Tabs */}
+      <View style={styles.tabRow}>
+        {[
+          { key: 'feed', label: '🌍 Remix Feed' },
+          { key: 'battles', label: '⚔️ Battles' },
+        ].map((t) => (
+          <TouchableOpacity
+            key={t.key}
+            style={[styles.tabButton, tab === t.key && styles.tabButtonActive]}
+            onPress={() => setTab(t.key)}
+          >
+            <Text style={[styles.tabText, tab === t.key && styles.tabTextActive]}>
+              {t.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      {tab === 'feed' &&
+        feed.map((post) => (
+          <View key={post.id} style={styles.feedCard}>
+            <View style={styles.feedHeader}>
+              <Ionicons name="person-circle-outline" size={32} color="#FF5656" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.feedUser}>@{post.user}</Text>
+                <Text style={styles.feedMeta}>remixed "{post.song}" · {post.style}</Text>
+              </View>
+            </View>
+            <View style={styles.feedActions}>
+              <TouchableOpacity style={styles.feedAction} onPress={() => toggleLike(post.id)}>
+                <Ionicons
+                  name={post.liked ? 'heart' : 'heart-outline'}
+                  size={20}
+                  color={post.liked ? '#FF5656' : '#aaa'}
+                />
+                <Text style={styles.feedActionText}>{post.likes}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.feedAction}>
+                <Ionicons name="play-outline" size={20} color="#aaa" />
+                <Text style={styles.feedActionText}>Play</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.feedAction}
+                onPress={() =>
+                  Share.share({ message: `🎧 Listen to @${post.user}'s ${post.style} remix of "${post.song}" on NewJamz!` })
+                }
+              >
+                <Ionicons name="share-social-outline" size={20} color="#aaa" />
+                <Text style={styles.feedActionText}>Share</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ))}
+
+      {tab === 'battles' && (
+        <>
+          {battles.map((b) => (
+            <View key={b.id} style={styles.feedCard}>
+              <Text style={styles.battleSong}>⚔️ Battle: "{b.song}"</Text>
+              {['a', 'b'].map((side) => {
+                const total = b.a.votes + b.b.votes;
+                const pct = Math.round((b[side].votes / total) * 100);
+                return (
+                  <TouchableOpacity
+                    key={side}
+                    style={[
+                      styles.battleRow,
+                      b.voted === side && styles.battleRowVoted,
+                    ]}
+                    onPress={() => vote(b.id, side)}
+                    disabled={!!b.voted}
+                  >
+                    <Text style={styles.feedUser}>@{b[side].user}</Text>
+                    <View style={styles.progressBarOuter}>
+                      <View style={[styles.progressBarInner, { width: `${pct}%` }]} />
+                    </View>
+                    <Text style={styles.feedMeta}>{b[side].votes} votes ({pct}%)</Text>
+                  </TouchableOpacity>
+                );
+              })}
+              {b.voted && <Text style={styles.helperText}>✓ You voted — thanks!</Text>}
+            </View>
+          ))}
+          <TouchableOpacity style={styles.primaryButton} onPress={challengeFriend}>
+            <Ionicons name="flash-outline" size={18} color="#fff" />
+            <Text style={styles.primaryButtonText}>Challenge a Friend</Text>
+          </TouchableOpacity>
+        </>
+      )}
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// PRESETS SCREEN
+// ─────────────────────────────────────────────
+function PresetsScreen({ navigation }) {
+  const { presets, deletePreset } = useContext(AppContext);
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.openDrawer()}>
+          <Ionicons name="menu-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>Presets</Text>
+        <View style={{ width: 28 }} />
+      </View>
+
+      {presets.length === 0 && (
+        <Text style={styles.helperText}>
+          No presets yet — dial in a remix on the New Jamz screen and hit ⭐ to save it.
+        </Text>
+      )}
+      {presets.map((p) => (
+        <View key={p.id} style={styles.mixCard}>
+          <Text style={styles.mixEmoji}>⭐</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.mixTitle}>{p.name}</Text>
+            <Text style={styles.mixSubtitle}>{p.detail}</Text>
+          </View>
+          <TouchableOpacity
+            onPress={() => Alert.alert('Preset Applied', `"${p.name}" loaded onto the current track.`)}
+          >
+            <Ionicons name="play-circle-outline" size={30} color="#FF5656" />
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => deletePreset(p.id)}>
+            <Ionicons name="trash-outline" size={22} color="#888" />
+          </TouchableOpacity>
+        </View>
+      ))}
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// HISTORY SCREEN — every remix you've made
+// ─────────────────────────────────────────────
+function HistoryScreen({ navigation }) {
+  const { history } = useContext(AppContext);
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.openDrawer()}>
+          <Ionicons name="menu-outline" size={28} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>History</Text>
+        <View style={{ width: 28 }} />
+      </View>
+
+      {history.map((h) => (
+        <View key={h.id} style={styles.mixCard}>
+          <Text style={styles.mixEmoji}>🕘</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.mixTitle}>{h.title}</Text>
+            <Text style={styles.mixSubtitle}>{h.detail}</Text>
+            <Text style={styles.historyDate}>{h.date}</Text>
+          </View>
+        </View>
+      ))}
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// STARTER / LIBRARY SCREEN
+// ─────────────────────────────────────────────
+function StarterScreen({ navigation }) {
+  const mixes = [
+    { title: 'Best of the Millennium', subtitle: 'Your last mix', emoji: '🏆' },
+    { title: 'Late Night Drive', subtitle: 'Saved mix', emoji: '🌙' },
+    { title: 'Morning Energy', subtitle: 'Saved mix', emoji: '☀️' },
+  ];
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <Text style={styles.bigTitle}>NewJamz</Text>
+      <Text style={styles.subtitle}>Your remix studio</Text>
+
+      {mixes.map((mix) => (
+        <TouchableOpacity
+          key={mix.title}
+          style={styles.mixCard}
+          onPress={() => navigation.navigate('New Jamz')}
+        >
+          <Text style={styles.mixEmoji}>{mix.emoji}</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.mixTitle}>{mix.title}</Text>
+            <Text style={styles.mixSubtitle}>{mix.subtitle}</Text>
+          </View>
+          <Ionicons name="play-circle-outline" size={32} color="#FF5656" />
+        </TouchableOpacity>
+      ))}
+
+      <TouchableOpacity
+        style={styles.primaryButton}
+        onPress={() => navigation.navigate('New Jamz')}
+      >
+        <Ionicons name="add-circle-outline" size={18} color="#fff" />
+        <Text style={styles.primaryButtonText}>Begin New Mix</Text>
+      </TouchableOpacity>
+
+      <View style={styles.quickGrid}>
+        <TouchableOpacity style={styles.quickTile} onPress={() => navigation.navigate('DJ Mode')}>
+          <Text style={styles.styleEmoji}>🎛️</Text>
+          <Text style={styles.styleChipText}>DJ Mode</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.quickTile} onPress={() => navigation.navigate('Social')}>
+          <Text style={styles.styleEmoji}>⚔️</Text>
+          <Text style={styles.styleChipText}>Battles</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.quickTile} onPress={() => navigation.navigate('Presets')}>
+          <Text style={styles.styleEmoji}>⭐</Text>
+          <Text style={styles.styleChipText}>Presets</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.quickTile} onPress={() => navigation.navigate('History')}>
+          <Text style={styles.styleEmoji}>🕘</Text>
+          <Text style={styles.styleChipText}>History</Text>
+        </TouchableOpacity>
+      </View>
+
+      <TouchableOpacity
+        style={styles.secondaryButton}
+        onPress={() => navigation.navigate('Profile')}
+      >
+        <Text style={styles.secondaryButtonText}>Settings & Profile</Text>
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// PROFILE / SETTINGS SCREEN
+// ─────────────────────────────────────────────
+function ProfileScreen({ navigation }) {
+  const menuItems = [
+    { icon: 'information-circle-outline', label: 'Personal Information' },
+    { icon: 'key-outline', label: 'Sign In & Security' },
+    { icon: 'people-outline', label: 'Family Sharing' },
+    { icon: 'document-text-outline', label: 'Terms & Conditions' },
+  ];
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.screenContent}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back-outline" size={26} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.appTitle}>Profile</Text>
+        <View style={{ width: 26 }} />
+      </View>
+
+      <View style={styles.avatarContainer}>
+        <Ionicons name="person-circle-outline" size={100} color="#fff" />
+        <Text style={styles.profileName}>Miles Henderson</Text>
+        <Text style={styles.profileEmail}>eastvillagemiles@gmail.com</Text>
+      </View>
+
+      <TouchableOpacity style={styles.editProfileButton}>
+        <Text style={styles.editProfileText}>Edit Profile</Text>
+      </TouchableOpacity>
+
+      <View style={styles.menuCard}>
+        {menuItems.map((item) => (
+          <TouchableOpacity key={item.label} style={styles.menuRow}>
+            <Ionicons name={item.icon} size={20} color="#FF5656" />
+            <Text style={styles.menuLabel}>{item.label}</Text>
+            <Ionicons name="chevron-forward-outline" size={18} color="#888" />
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <TouchableOpacity
+        style={styles.logoutButton}
+        onPress={() => Alert.alert('Log Out', 'Are you sure?', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Log Out', style: 'destructive' },
+        ])}
+      >
+        <Text style={styles.logoutText}>Log Out</Text>
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────
+// NAVIGATION
+// ─────────────────────────────────────────────
+const Drawer = createDrawerNavigator();
+
+export default function App() {
+  return (
+    <AppProvider>
+      <NavigationContainer>
+        <Drawer.Navigator
+          initialRouteName="Starter"
+          screenOptions={{
+            headerShown: false,
+            drawerStyle: { backgroundColor: '#1A1A1A' },
+            drawerLabelStyle: { color: '#fff', fontSize: 16 },
+            drawerActiveTintColor: '#FF5656',
+          }}
+        >
+          <Drawer.Screen name="Starter" component={StarterScreen} />
+          <Drawer.Screen name="New Jamz" component={HomeScreen} />
+          <Drawer.Screen name="AI Tools" component={AIToolsScreen} />
+          <Drawer.Screen name="DJ Mode" component={DJModeScreen} />
+          <Drawer.Screen name="Social" component={SocialScreen} />
+          <Drawer.Screen name="Presets" component={PresetsScreen} />
+          <Drawer.Screen name="History" component={HistoryScreen} />
+          <Drawer.Screen name="Profile" component={ProfileScreen} />
+        </Drawer.Navigator>
+      </NavigationContainer>
+    </AppProvider>
+  );
+}
+
+// ─────────────────────────────────────────────
+// STYLES
+// ─────────────────────────────────────────────
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1,
+    backgroundColor: '#1A1A1A',
+  },
+  screenContent: {
+    padding: 20,
+    paddingBottom: 60,
+  },
+
+  // Header
+  headerRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 40,
+    marginBottom: 24,
+  },
+  appTitle: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: '#fff',
+    letterSpacing: 1,
+  },
+
+  // Starter
+  bigTitle: {
+    fontSize: 52,
+    fontWeight: '800',
+    color: '#FF5656',
+    marginTop: 60,
+    marginBottom: 4,
+  },
+  subtitle: {
+    fontSize: 16,
+    color: '#aaa',
+    marginBottom: 32,
+  },
+  mixCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 12,
+    gap: 12,
+  },
+  mixEmoji: { fontSize: 28 },
+  mixTitle: { fontSize: 16, fontWeight: '600', color: '#fff' },
+  mixSubtitle: { fontSize: 13, color: '#888', marginTop: 2 },
+  historyDate: { fontSize: 12, color: '#666', marginTop: 4 },
+
+  quickGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    marginBottom: 12,
+  },
+  quickTile: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 12,
+    paddingVertical: 16,
+    alignItems: 'center',
+    width: '47%',
+  },
+
+  // Now Playing
+  nowPlayingCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 20,
+    alignItems: 'center',
+    paddingVertical: 32,
+    paddingHorizontal: 16,
+    marginBottom: 24,
+  },
+  albumArtPlaceholder: {
+    width: 160,
+    height: 160,
+    borderRadius: 16,
+    backgroundColor: '#111',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  songTitle: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: '#fff',
+  },
+  songArtist: {
+    fontSize: 15,
+    color: '#aaa',
+    marginTop: 4,
+  },
+  progressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    width: '100%',
+    marginTop: 16,
+  },
+  timeText: { color: '#888', fontSize: 12, width: 36, textAlign: 'center' },
+
+  // Playback
+  playbackRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 24,
+    marginBottom: 16,
+  },
+  playButton: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: '#fff',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  recordingBanner: {
+    color: '#FF5656',
+    textAlign: 'center',
+    fontWeight: '700',
+    marginBottom: 16,
+  },
+
+  // Section / control cards
+  sectionLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#888',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+    marginBottom: 12,
+  },
+  controlCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 24,
+  },
+  controlHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  controlValue: {
+    color: '#fff',
+    fontSize: 20,
+    fontWeight: '700',
+  },
+  resetText: { color: '#FF5656', fontSize: 13, fontWeight: '600' },
+  helperText: { color: '#888', fontSize: 13, marginTop: 6 },
+
+  // Key changer
+  keyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 24,
+  },
+  keyButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#FF5656',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+
+  // Loop
+  loopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  loopBadge: {
+    backgroundColor: '#1A1A1A',
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+  loopBadgeText: { color: '#fff', fontWeight: '600', fontSize: 13 },
+  loopButton: {
+    flex: 1,
+    flexDirection: 'row',
+    backgroundColor: '#FF5656',
+    borderRadius: 8,
+    paddingVertical: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 6,
+  },
+  loopButtonText: { color: '#fff', fontWeight: '700' },
+
+  // Lyrics
+  lyricsHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  lyricsCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    padding: 20,
+    marginBottom: 24,
+  },
+  lyricLine: {
+    color: '#777',
+    fontSize: 15,
+    lineHeight: 28,
+  },
+  lyricLineActive: {
+    color: '#FF5656',
+    fontWeight: '700',
+    fontSize: 16,
+  },
+
+  // Remix tracks
+  remixCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    marginBottom: 24,
+  },
+  trackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: '#333',
+    gap: 12,
+  },
+  trackEmoji: { fontSize: 22 },
+  trackLabel: { flex: 1, fontSize: 16, color: '#fff' },
+
+  // Presets
+  presetRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 24,
+  },
+  presetInput: {
+    flex: 1,
+    backgroundColor: '#2A2A2A',
+    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    color: '#fff',
+    fontSize: 15,
+  },
+  presetSaveButton: {
+    backgroundColor: '#FF5656',
+    borderRadius: 12,
+    width: 48,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+
+  // Buttons
+  primaryButton: {
+    flexDirection: 'row',
+    backgroundColor: '#FF5656',
+    borderRadius: 12,
+    paddingVertical: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 12,
+  },
+  primaryButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  secondaryButton: {
+    borderRadius: 12,
+    paddingVertical: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#444',
+    marginBottom: 12,
+  },
+  secondaryButtonText: {
+    color: '#aaa',
+    fontSize: 16,
+  },
+  smallButton: {
+    flexDirection: 'row',
+    backgroundColor: '#FF5656',
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    alignSelf: 'flex-start',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 12,
+  },
+  smallButtonText: { color: '#fff', fontWeight: '700', fontSize: 14 },
+
+  // Progress bars
+  progressBarOuter: {
+    height: 8,
+    backgroundColor: '#1A1A1A',
+    borderRadius: 4,
+    marginVertical: 6,
+    overflow: 'hidden',
+  },
+  progressBarInner: {
+    height: 8,
+    backgroundColor: '#FF5656',
+    borderRadius: 4,
+  },
+
+  // AI Tools
+  analyzingRow: { flexDirection: 'row', alignItems: 'center' },
+  moodResult: { color: '#fff', fontSize: 16, fontWeight: '600', lineHeight: 24 },
+  styleGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    marginBottom: 24,
+  },
+  styleChip: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 12,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    width: '47%',
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  styleChipSelected: {
+    borderColor: '#FF5656',
+    backgroundColor: '#3A1A1A',
+  },
+  styleEmoji: { fontSize: 28, marginBottom: 6 },
+  styleChipText: { color: '#aaa', fontSize: 14, fontWeight: '600' },
+  styleChipTextSelected: { color: '#FF5656' },
+  fxActiveText: { color: '#FF5656', fontWeight: '700' },
+
+  // DJ Mode
+  deckRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginBottom: 24,
+  },
+  deckCard: {
+    flex: 1,
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    padding: 16,
+    alignItems: 'center',
+  },
+  deckTitle: { color: '#888', fontSize: 13, fontWeight: '700', textTransform: 'uppercase' },
+  deckSong: { color: '#fff', fontSize: 16, fontWeight: '600', marginVertical: 8 },
+  deckPlayButton: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#fff',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  crossfadeLabels: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+
+  // Social
+  tabRow: {
+    flexDirection: 'row',
+    backgroundColor: '#2A2A2A',
+    borderRadius: 12,
+    padding: 4,
+    marginBottom: 20,
+  },
+  tabButton: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  tabButtonActive: { backgroundColor: '#FF5656' },
+  tabText: { color: '#aaa', fontWeight: '600' },
+  tabTextActive: { color: '#fff' },
+  feedCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 12,
+  },
+  feedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 10,
+  },
+  feedUser: { color: '#fff', fontWeight: '700', fontSize: 15 },
+  feedMeta: { color: '#888', fontSize: 13, marginTop: 2 },
+  feedActions: {
+    flexDirection: 'row',
+    gap: 24,
+    borderTopWidth: 1,
+    borderTopColor: '#333',
+    paddingTop: 10,
+  },
+  feedAction: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  feedActionText: { color: '#aaa', fontSize: 13 },
+  battleSong: { color: '#fff', fontWeight: '700', fontSize: 16, marginBottom: 12 },
+  battleRow: {
+    backgroundColor: '#1A1A1A',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 8,
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  battleRowVoted: { borderColor: '#FF5656' },
+
+  // Profile
+  avatarContainer: {
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  profileName: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: '#fff',
+    marginTop: 8,
+  },
+  profileEmail: {
+    fontSize: 14,
+    color: '#888',
+    marginTop: 4,
+  },
+  editProfileButton: {
+    alignSelf: 'center',
+    borderWidth: 1,
+    borderColor: '#FF5656',
+    borderRadius: 20,
+    paddingVertical: 8,
+    paddingHorizontal: 24,
+    marginBottom: 28,
+  },
+  editProfileText: { color: '#FF5656', fontWeight: '600' },
+  menuCard: {
+    backgroundColor: '#2A2A2A',
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    marginBottom: 24,
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: '#333',
+    gap: 12,
+  },
+  menuLabel: { flex: 1, color: '#fff', fontSize: 16 },
+  logoutButton: {
+    alignItems: 'center',
+    paddingVertical: 14,
+  },
+  logoutText: { color: '#FF5656', fontSize: 16, fontWeight: '600' },
+});
